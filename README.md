@@ -214,7 +214,7 @@ python -m pytest tests/ -v
 |----------|-------------|---------|
 | `BASE_URL` | API base URL | `https://hcm-demo.digit.org` |
 | `USERNAME` | API username | `Shreya` |
-| `PASSWORD` | API password | `eGov@1234` |
+| `PASSWORD` | API password | `your_password` |
 | `TENANTID` | Tenant identifier | `mz` |
 | `LOCALE` | Locale setting | `en_MZ` |
 | `USERTYPE` | User type | `EMPLOYEE` |
