@@ -6,11 +6,12 @@ from utils.config import tenantId
 # Load environment variables from .env file
 load_dotenv(override=True)  # This forces reloading of updated values
 
-def get_auth_token(service: str):
+def get_auth_token(service: str = None):
+    """Fetch an OAuth token. ``service`` is accepted for backwards
+    compatibility but unused — credentials come entirely from the environment.
+    """
     url = os.getenv("BASE_URL") + "/user/oauth/token"
-    # print("URL ", url)
 
-    # Build dynamic payload based on service (role)
     payload = {
         "username": os.getenv("USERNAME"),
         "password": os.getenv("PASSWORD"),

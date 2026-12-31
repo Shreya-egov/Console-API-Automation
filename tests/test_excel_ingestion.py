@@ -1,16 +1,20 @@
 import pytest
 import uuid
-import json
 import os
-import time
 import requests as raw_requests
 from utils.api_client import APIClient
-from utils.data_loader import load_payload, apply_dynamic_dates
+from utils.data_loader import (
+    load_payload, apply_campaign_variables, fill_generated_template,
+)
 from utils.auth import get_auth_token
+from utils.campaign_helpers import (
+    get_campaign_request_info, load_campaign_ids, save_campaign_ids,
+    search_campaign, poll_until,
+)
 from utils.config import (
     tenantId, locale, BASE_URL,
     SERVICE_EXCEL_INGESTION, SERVICE_FILESTORE, SERVICE_PROJECT_FACTORY,
-    hierarchyType,
+    hierarchyType, uploadTemplatePath, templateDataPath,
 )
 
 
@@ -18,73 +22,6 @@ from utils.config import (
 EXCEL_INGESTION_BASE = SERVICE_EXCEL_INGESTION
 FILESTORE_BASE = SERVICE_FILESTORE
 PROJECT_FACTORY_BASE = SERVICE_PROJECT_FACTORY
-UPLOAD_FILESTORE_ID = "da4bd5c6-0a01-4079-9a95-af5bfcbc43fc"
-
-
-# --- Request Info Helper ---
-def get_campaign_request_info(token: str) -> dict:
-    """Get request info with Campaign Manager role."""
-    return {
-        "apiId": "Rainmaker",
-        "authToken": token,
-        "userInfo": {
-            "id": 31582,
-            "uuid": "4687260d-1b70-4262-b280-31a61534583e",
-            "userName": "ACM11",
-            "name": "ACM11",
-            "mobileNumber": "9678012445",
-            "emailId": "acm@gmail.com",
-            "locale": None,
-            "type": "EMPLOYEE",
-            "roles": [
-                {
-                    "name": "Campaign Manager",
-                    "code": "CAMPAIGN_MANAGER",
-                    "tenantId": tenantId
-                }
-            ],
-            "active": True,
-            "tenantId": tenantId,
-            "permanentCity": None
-        },
-        "msgId": f"{uuid.uuid4()}|{locale}",
-        "plainAccessRequest": {}
-    }
-
-
-# --- Data Persistence ---
-
-def load_campaign_ids():
-    """Load campaign IDs from the output file."""
-    output_path = os.path.join(os.path.dirname(__file__), "..", "data", "outputs", "campaign_ids.json")
-    if os.path.exists(output_path):
-        with open(output_path, "r") as f:
-            return json.load(f)
-    return None
-
-
-def save_campaign_ids(data):
-    """Save campaign data to the output file."""
-    output_path = os.path.join(os.path.dirname(__file__), "..", "data", "outputs", "campaign_ids.json")
-    with open(output_path, "w") as f:
-        json.dump(data, f, indent=2)
-
-
-# --- Campaign Search (to get projectType / hierarchyType for existing campaign) ---
-
-def search_campaign(token, client, campaign_id):
-    """Search for a campaign by ID to retrieve its details."""
-    payload = load_payload("campaign", "search_campaign.json")
-    payload["RequestInfo"] = get_campaign_request_info(token)
-    payload["CampaignDetails"]["tenantId"] = tenantId
-    payload["CampaignDetails"]["ids"] = [campaign_id]
-
-    # Remove empty campaignNumber when searching by ID only
-    if "campaignNumber" in payload["CampaignDetails"] and not payload["CampaignDetails"]["campaignNumber"]:
-        del payload["CampaignDetails"]["campaignNumber"]
-
-    url = f"{PROJECT_FACTORY_BASE}/search"
-    return client.post(url, payload)
 
 
 # --- Excel Ingestion Helpers ---
@@ -124,29 +61,20 @@ def wait_for_generation_complete(token, client, generation_id, max_attempts=30, 
     Poll generation status until it reaches 'completed' or 'failed'.
     Returns (response, fileStoreId_or_None, status_reached).
     """
-    for attempt in range(1, max_attempts + 1):
+    def poll():
         response = search_generation_status(token, client, generation_id)
-
+        status, file_store_id = None, None
         if response.status_code == 200:
-            data = response.json()
-            details = data.get("GenerationDetails", [])
+            details = response.json().get("GenerationDetails", [])
             if isinstance(details, list) and len(details) > 0:
                 status = details[0].get("status")
                 file_store_id = details[0].get("fileStoreId")
-                print(f"  Attempt {attempt}: Generation status = {status}")
-                if status == "completed":
-                    print(f"  Generation completed after {attempt} attempt(s)")
-                    return response, file_store_id, True
-                if status == "failed":
-                    print(f"  Generation failed.")
-                    return response, None, False
+        return status, response, file_store_id
 
-        if attempt < max_attempts:
-            print(f"  Waiting for generation to complete... (attempt {attempt}/{max_attempts})")
-            time.sleep(delay)
-
-    print(f"  Generation did not complete after {max_attempts} attempts")
-    return response, None, False
+    response, success, file_store_id = poll_until(
+        poll, max_attempts=max_attempts, delay=delay, label="Generation status"
+    )
+    return response, (file_store_id if success else None), success
 
 
 # --- Filestore Helpers ---
@@ -235,28 +163,19 @@ def wait_for_process_complete(token, client, process_id, max_attempts=60, delay=
     Poll process status until it reaches 'completed' or 'failed'.
     Returns (response, status_reached).
     """
-    for attempt in range(1, max_attempts + 1):
+    def poll():
         response = search_process_status(token, client, process_id)
-
+        status = None
         if response.status_code == 200:
-            data = response.json()
-            details = data.get("ProcessingDetails", [])
+            details = response.json().get("ProcessingDetails", [])
             if isinstance(details, list) and len(details) > 0:
                 status = details[0].get("status")
-                print(f"  Attempt {attempt}: Process status = {status}")
-                if status == "completed":
-                    print(f"  Processing completed after {attempt} attempt(s)")
-                    return response, True
-                if status == "failed":
-                    print(f"  Processing failed.")
-                    return response, False
+        return status, response, None
 
-        if attempt < max_attempts:
-            print(f"  Waiting for processing to complete... (attempt {attempt}/{max_attempts})")
-            time.sleep(delay)
-
-    print(f"  Processing did not complete after {max_attempts} attempts")
-    return response, False
+    response, success, _ = poll_until(
+        poll, max_attempts=max_attempts, delay=delay, label="Process status"
+    )
+    return response, success
 
 
 # --- Test Cases ---
@@ -265,9 +184,9 @@ class TestGenerateExcelTemplate:
     """Test cases for Excel template generation init."""
 
     @pytest.fixture(autouse=True)
-    def setup(self):
-        self.token = get_auth_token("user")
-        self.client = APIClient(token=self.token)
+    def setup(self, auth_token, api_client):
+        self.token = auth_token
+        self.client = api_client
         self.campaign_data = load_campaign_ids()
 
     def test_generate_init_success(self):
@@ -276,7 +195,7 @@ class TestGenerateExcelTemplate:
         campaign_id = self.campaign_data["campaignId"]
 
         # Get campaign details to retrieve hierarchyType and projectType
-        search_resp = search_campaign(self.token, self.client, campaign_id)
+        search_resp = search_campaign(self.token, self.client, campaign_id=campaign_id)
         assert search_resp.status_code == 200, f"Campaign search failed: {search_resp.text}"
         campaigns = search_resp.json().get("CampaignDetails", [])
         assert len(campaigns) > 0, "No campaign found"
@@ -311,9 +230,9 @@ class TestGenerationSearch:
     """Test cases for generation search/polling."""
 
     @pytest.fixture(autouse=True)
-    def setup(self):
-        self.token = get_auth_token("user")
-        self.client = APIClient(token=self.token)
+    def setup(self, auth_token, api_client):
+        self.token = auth_token
+        self.client = api_client
 
     def test_generation_search_invalid_id(self):
         """Test searching with a non-existent generation ID."""
@@ -330,9 +249,9 @@ class TestFileOperations:
     """Test cases for filestore download URL and upload."""
 
     @pytest.fixture(autouse=True)
-    def setup(self):
-        self.token = get_auth_token("user")
-        self.client = APIClient(token=self.token)
+    def setup(self, auth_token, api_client):
+        self.token = auth_token
+        self.client = api_client
 
     def test_get_file_download_url_invalid_id(self):
         """Test getting download URL with an invalid filestoreId."""
@@ -346,9 +265,9 @@ class TestProcessValidation:
     """Test cases for process validation API."""
 
     @pytest.fixture(autouse=True)
-    def setup(self):
-        self.token = get_auth_token("user")
-        self.client = APIClient(token=self.token)
+    def setup(self, auth_token, api_client):
+        self.token = auth_token
+        self.client = api_client
         self.campaign_data = load_campaign_ids()
 
     def test_process_validation_valid_id(self):
@@ -375,9 +294,9 @@ class TestProcessSearch:
     """Test cases for process search API."""
 
     @pytest.fixture(autouse=True)
-    def setup(self):
-        self.token = get_auth_token("user")
-        self.client = APIClient(token=self.token)
+    def setup(self, auth_token, api_client):
+        self.token = auth_token
+        self.client = api_client
         self.campaign_data = load_campaign_ids()
 
     def test_process_search_valid_id(self):
@@ -422,7 +341,7 @@ class TestProcessSearch:
 def create_campaign_setup(token, client, campaign_name=None):
     """Create a new campaign setup (draft)."""
     payload = load_payload("campaign", "create_setup.json")
-    payload = apply_dynamic_dates(payload)
+    payload = apply_campaign_variables(payload)
     payload["RequestInfo"] = get_campaign_request_info(token)
     payload["CampaignDetails"]["tenantId"] = tenantId
     payload["CampaignDetails"]["locale"] = locale
@@ -437,7 +356,7 @@ def create_campaign_setup(token, client, campaign_name=None):
 def update_campaign_boundary(token, client, campaign_id, campaign_number, campaign_name, hierarchy_type_val):
     """Update campaign with boundary information."""
     payload = load_payload("campaign", "update_boundary.json")
-    payload = apply_dynamic_dates(payload)
+    payload = apply_campaign_variables(payload)
     payload["RequestInfo"] = get_campaign_request_info(token)
     payload["CampaignDetails"]["id"] = campaign_id
     payload["CampaignDetails"]["campaignNumber"] = campaign_number
@@ -452,7 +371,7 @@ def update_campaign_boundary(token, client, campaign_id, campaign_number, campai
 def update_campaign_delivery(token, client, campaign_id, campaign_number, campaign_name, hierarchy_type_val):
     """Update campaign with delivery rules."""
     payload = load_payload("campaign", "update_delivery.json")
-    payload = apply_dynamic_dates(payload)
+    payload = apply_campaign_variables(payload)
     payload["RequestInfo"] = get_campaign_request_info(token)
     payload["CampaignDetails"]["id"] = campaign_id
     payload["CampaignDetails"]["campaignNumber"] = campaign_number
@@ -468,7 +387,7 @@ def update_campaign_files(token, client, campaign_id, campaign_number, campaign_
                           file_store_id=None):
     """Update campaign with resource files. Optionally override the filestoreId."""
     payload = load_payload("campaign", "update_files.json")
-    payload = apply_dynamic_dates(payload)
+    payload = apply_campaign_variables(payload)
     payload["RequestInfo"] = get_campaign_request_info(token)
     payload["CampaignDetails"]["id"] = campaign_id
     payload["CampaignDetails"]["campaignNumber"] = campaign_number
@@ -483,16 +402,24 @@ def update_campaign_files(token, client, campaign_id, campaign_number, campaign_
     return client.post(url, payload)
 
 
-def finalize_campaign(token, client, campaign_id, campaign_number, campaign_name):
-    """Finalize and create the campaign (change action to 'create')."""
+def finalize_campaign(token, client, campaign_id, campaign_number, campaign_name,
+                      file_store_id=None):
+    """Finalize and create the campaign (change action to 'create').
+
+    Optionally override the resource filestoreId so the finalized campaign
+    points at the same uploaded resource file used during the flow.
+    """
     payload = load_payload("campaign", "create_campaign.json")
-    payload = apply_dynamic_dates(payload)
+    payload = apply_campaign_variables(payload)
     payload["RequestInfo"] = get_campaign_request_info(token)
     payload["CampaignDetails"]["id"] = campaign_id
     payload["CampaignDetails"]["campaignNumber"] = campaign_number
     payload["CampaignDetails"]["campaignName"] = campaign_name
     payload["CampaignDetails"]["tenantId"] = tenantId
     payload["CampaignDetails"]["locale"] = locale
+    if file_store_id and "resources" in payload["CampaignDetails"]:
+        for resource in payload["CampaignDetails"]["resources"]:
+            resource["filestoreId"] = file_store_id
     url = f"{PROJECT_FACTORY_BASE}/update"
     return client.post(url, payload)
 
@@ -500,44 +427,33 @@ def finalize_campaign(token, client, campaign_id, campaign_number, campaign_name
 def wait_for_campaign_status(token, client, campaign_number, target_status="created",
                              max_attempts=60, delay=5):
     """Poll for campaign status until it reaches the target status."""
-    for attempt in range(1, max_attempts + 1):
-        payload = load_payload("campaign", "search_campaign.json")
-        payload["RequestInfo"] = get_campaign_request_info(token)
-        payload["CampaignDetails"]["tenantId"] = tenantId
-        payload["CampaignDetails"]["campaignNumber"] = campaign_number
-        url = f"{PROJECT_FACTORY_BASE}/search"
-        response = client.post(url, payload)
-
+    def poll():
+        response = search_campaign(token, client, campaign_number=campaign_number)
+        status = None
         if response.status_code == 200:
-            data = response.json()
-            campaigns = data.get("CampaignDetails", [])
+            campaigns = response.json().get("CampaignDetails", [])
             if isinstance(campaigns, list) and len(campaigns) > 0:
-                campaign = next((c for c in campaigns if c.get("campaignNumber") == campaign_number), None)
+                campaign = next(
+                    (c for c in campaigns if c.get("campaignNumber") == campaign_number), None
+                )
                 if campaign:
-                    current_status = campaign.get("status")
-                    print(f"  Attempt {attempt}: Campaign status = {current_status}")
-                    if current_status == target_status:
-                        print(f"  Campaign reached '{target_status}' after {attempt} attempt(s)")
-                        return response, True
-                    if current_status == "failed":
-                        print(f"  Campaign reached 'failed' status. Stopping poll.")
-                        return response, False
+                    status = campaign.get("status")
+        return status, response, None
 
-        if attempt < max_attempts:
-            print(f"  Waiting for status '{target_status}'... (attempt {attempt}/{max_attempts})")
-            time.sleep(delay)
-
-    print(f"  Campaign did not reach '{target_status}' after {max_attempts} attempts")
-    return response, False
+    response, success, _ = poll_until(
+        poll, success=target_status, max_attempts=max_attempts, delay=delay,
+        label="Campaign status"
+    )
+    return response, success
 
 
 class TestExcelIngestionE2E:
     """End-to-end: draft campaign -> excel ingestion -> process -> finalize campaign."""
 
     @pytest.fixture(autouse=True)
-    def setup(self):
-        self.token = get_auth_token("user")
-        self.client = APIClient(token=self.token)
+    def setup(self, auth_token, api_client):
+        self.token = auth_token
+        self.client = api_client
 
     def test_full_excel_ingestion_flow(self):
         """
@@ -622,10 +538,32 @@ class TestExcelIngestionE2E:
         assert os.path.exists(local_file_path), f"Downloaded file not found: {local_file_path}"
         assert os.path.getsize(local_file_path) > 0, "Downloaded file is empty"
 
-        # --- Step 6: Use known upload filestoreId ---
-        print(f"\n=== Step 6: Using upload fileStoreId ===")
-        uploaded_file_store_id = UPLOAD_FILESTORE_ID
-        print(f"  Using fileStoreId: {uploaded_file_store_id}")
+        # --- Step 6: Upload the filled template to filestore ---
+        print(f"\n=== Step 6: Uploading filled template to filestore ===")
+        # Template resolution order:
+        #  1. UPLOAD_TEMPLATE_PATH  -> upload a ready template as-is.
+        #  2. TEMPLATE_DATA_PATH    -> fill the freshly generated template with
+        #     user data copied from the reference file (keeps this campaign's
+        #     embedded identity), then upload.
+        #  3. neither               -> upload the blank generated template.
+        if uploadTemplatePath:
+            upload_source = uploadTemplatePath
+        elif templateDataPath:
+            assert os.path.exists(templateDataPath), \
+                f"TEMPLATE_DATA_PATH not found: {templateDataPath}"
+            upload_source = fill_generated_template(local_file_path, templateDataPath)
+            print(f"  Filled generated template with data from "
+                  f"{os.path.basename(templateDataPath)}")
+        else:
+            upload_source = local_file_path
+        assert os.path.exists(upload_source), f"Upload template not found: {upload_source}"
+        upload_resp = upload_file(self.client, upload_source)
+        assert upload_resp.status_code in [200, 201], f"File upload failed: {upload_resp.text}"
+        upload_files = upload_resp.json().get("files", [])
+        assert upload_files, f"No files returned from upload: {upload_resp.text}"
+        uploaded_file_store_id = upload_files[0].get("fileStoreId")
+        assert uploaded_file_store_id, f"No fileStoreId in upload response: {upload_resp.text}"
+        print(f"  Uploaded {os.path.basename(upload_source)} -> fileStoreId: {uploaded_file_store_id}")
 
         # --- Step 7: Update campaign files with the uploaded resource ---
         print(f"\n=== Step 7: Updating campaign files ===")
@@ -640,7 +578,8 @@ class TestExcelIngestionE2E:
         self.token = get_auth_token("user")
         self.client = APIClient(token=self.token)
         create_resp = finalize_campaign(
-            self.token, self.client, campaign_id, campaign_number, campaign_name
+            self.token, self.client, campaign_id, campaign_number, campaign_name,
+            file_store_id=uploaded_file_store_id
         )
         assert create_resp.status_code == 200, f"Finalize campaign failed: {create_resp.text}"
 

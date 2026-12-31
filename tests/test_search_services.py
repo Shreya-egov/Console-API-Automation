@@ -1,11 +1,12 @@
 import pytest
-import uuid
 import json
 import os
 import time
-from utils.api_client import APIClient
-from utils.data_loader import load_payload, apply_dynamic_dates
-from utils.auth import get_auth_token
+from utils.data_loader import load_payload
+from utils.campaign_helpers import (
+    get_campaign_request_info, load_campaign_ids, save_campaign_ids,
+    search_campaign,
+)
 from utils.config import (
     tenantId, locale,
     SERVICE_PROJECT, SERVICE_PROJECT_FACILITY, SERVICE_PROJECT_STAFF, SERVICE_PROJECT_FACTORY
@@ -19,54 +20,7 @@ PROJECT_FACILITY_BASE = SERVICE_PROJECT_FACILITY
 PROJECT_STAFF_BASE = SERVICE_PROJECT_STAFF
 
 
-# --- Request Info Helper for Campaign Manager ---
-def get_campaign_request_info(token: str) -> dict:
-    """Get request info with Campaign Manager role."""
-    return {
-        "apiId": "Rainmaker",
-        "authToken": token,
-        "userInfo": {
-            "id": 31582,
-            "uuid": "4687260d-1b70-4262-b280-31a61534583e",
-            "userName": "ACM11",
-            "name": "ACM11",
-            "mobileNumber": "9678012445",
-            "emailId": "acm@gmail.com",
-            "locale": None,
-            "type": "EMPLOYEE",
-            "roles": [
-                {
-                    "name": "Campaign Manager",
-                    "code": "CAMPAIGN_MANAGER",
-                    "tenantId": tenantId
-                }
-            ],
-            "active": True,
-            "tenantId": tenantId,
-            "permanentCity": None
-        },
-        "msgId": f"{uuid.uuid4()}|en_MZ",
-        "plainAccessRequest": {}
-    }
-
-
 # --- Helper Functions ---
-
-def load_campaign_ids():
-    """Load campaign IDs from the output file."""
-    output_path = os.path.join(os.path.dirname(__file__), "..", "data", "outputs", "campaign_ids.json")
-    if os.path.exists(output_path):
-        with open(output_path, "r") as f:
-            return json.load(f)
-    return None
-
-
-def save_campaign_ids(data):
-    """Save campaign data to the output file."""
-    output_path = os.path.join(os.path.dirname(__file__), "..", "data", "outputs", "campaign_ids.json")
-    with open(output_path, "w") as f:
-        json.dump(data, f, indent=2)
-
 
 def generate_dashboard(data):
     """Generate the HTML dashboard report from campaign data."""
@@ -84,26 +38,6 @@ def generate_dashboard(data):
         f.write(html)
 
     print(f"Dashboard generated: {os.path.abspath(output_path)}")
-
-
-def search_campaign(token, client, campaign_number=None, campaign_id=None):
-    """Search for a campaign by campaign number or ID."""
-    payload = load_payload("campaign", "search_campaign.json")
-    payload["RequestInfo"] = get_campaign_request_info(token)
-    payload["CampaignDetails"]["tenantId"] = tenantId
-
-    if campaign_number:
-        payload["CampaignDetails"]["campaignNumber"] = campaign_number
-    elif "campaignNumber" in payload["CampaignDetails"]:
-        # Remove empty campaignNumber when searching by ID only
-        del payload["CampaignDetails"]["campaignNumber"]
-
-    if campaign_id:
-        payload["CampaignDetails"]["ids"] = [campaign_id]
-
-    url = f"{PROJECT_FACTORY_BASE}/search"
-    response = client.post(url, payload)
-    return response
 
 
 def search_project(token, client, campaign_number):
@@ -180,10 +114,10 @@ class TestCampaignSearchService:
     """Test cases for campaign search API."""
 
     @pytest.fixture(autouse=True)
-    def setup(self):
+    def setup(self, auth_token, api_client):
         """Setup test fixtures."""
-        self.token = get_auth_token("user")
-        self.client = APIClient(token=self.token)
+        self.token = auth_token
+        self.client = api_client
         self.campaign_data = load_campaign_ids()
 
     def test_search_campaign_by_number(self):
@@ -303,10 +237,10 @@ class TestProjectSearchService:
     """Test cases for project search API."""
 
     @pytest.fixture(autouse=True)
-    def setup(self):
+    def setup(self, auth_token, api_client):
         """Setup test fixtures."""
-        self.token = get_auth_token("user")
-        self.client = APIClient(token=self.token)
+        self.token = auth_token
+        self.client = api_client
         self.campaign_data = load_campaign_ids()
 
     def test_search_project_by_campaign_number(self):
@@ -429,10 +363,10 @@ class TestProjectFacilitySearchService:
     """Test cases for project facility search API."""
 
     @pytest.fixture(autouse=True)
-    def setup(self):
+    def setup(self, auth_token, api_client):
         """Setup test fixtures."""
-        self.token = get_auth_token("user")
-        self.client = APIClient(token=self.token)
+        self.token = auth_token
+        self.client = api_client
         self.campaign_data = load_campaign_ids()
         self.project_ids = self._get_project_ids()
 
@@ -547,10 +481,10 @@ class TestProjectStaffSearchService:
     """Test cases for project staff search API."""
 
     @pytest.fixture(autouse=True)
-    def setup(self):
+    def setup(self, auth_token, api_client):
         """Setup test fixtures."""
-        self.token = get_auth_token("user")
-        self.client = APIClient(token=self.token)
+        self.token = auth_token
+        self.client = api_client
         self.campaign_data = load_campaign_ids()
         self.project_ids = self._get_project_ids()
 
@@ -665,10 +599,10 @@ class TestSearchServicesE2E:
     """End-to-end tests for all search services."""
 
     @pytest.fixture(autouse=True)
-    def setup(self):
+    def setup(self, auth_token, api_client):
         """Setup test fixtures."""
-        self.token = get_auth_token("user")
-        self.client = APIClient(token=self.token)
+        self.token = auth_token
+        self.client = api_client
         self.campaign_data = load_campaign_ids()
 
     def test_complete_search_flow(self):

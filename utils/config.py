@@ -13,6 +13,11 @@ hierarchyType = os.getenv("HIERARCHYTYPE")
 boundaryCode = os.getenv("BOUNDARY_CODE")
 boundaryType=os.getenv("BOUNDARY_TYPE")
 
+# Campaign Configuration
+projectType = os.getenv("PROJECT_TYPE", "Bednet")
+uploadTemplatePath = os.getenv("UPLOAD_TEMPLATE_PATH")
+templateDataPath = os.getenv("TEMPLATE_DATA_PATH")
+
 if not BASE_URL:
     raise ValueError("BASE_URL not found in .env")
 

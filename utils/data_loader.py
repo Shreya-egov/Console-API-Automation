@@ -3,6 +3,8 @@ import os
 from datetime import datetime, timedelta
 from dateutil.relativedelta import relativedelta
 
+from utils.config import projectType, hierarchyType, boundaryCode
+
 
 def get_tomorrow_timestamp():
     """
@@ -78,6 +80,99 @@ def apply_dynamic_dates(payload):
                         cycle_data["toDate"] = end_iso
 
     return payload
+
+
+def apply_campaign_variables(payload):
+    """
+    Inject campaign variables into a campaign payload from config (.env):
+      - projectType   (PROJECT_TYPE)
+      - hierarchyType  (HIERARCHYTYPE)
+      - boundaryCode   (BOUNDARY_CODE)
+
+    The boundaryCode drives both the top-level CampaignDetails.boundaryCode
+    field and the root boundary entry (isRoot=True). Any child boundary whose
+    parent referenced the old root code is re-pointed to the new root code so
+    the boundary tree stays consistent.
+
+    Dynamic dates (startDate=tomorrow, endDate=one month later) are applied too
+    via apply_dynamic_dates().
+    """
+    if "CampaignDetails" not in payload:
+        return payload
+
+    details = payload["CampaignDetails"]
+
+    # Only override fields that already exist in the payload.
+    if "projectType" in details and projectType is not None:
+        details["projectType"] = projectType
+    if "hierarchyType" in details and hierarchyType is not None:
+        details["hierarchyType"] = hierarchyType
+    if "boundaryCode" in details and boundaryCode is not None:
+        details["boundaryCode"] = boundaryCode
+
+    # Update the root boundary and re-point its direct children.
+    if boundaryCode is not None and "boundaries" in details:
+        boundaries = details["boundaries"]
+        root = next((b for b in boundaries if b.get("isRoot")), None)
+        if root is not None:
+            old_root_code = root.get("code")
+            root["code"] = boundaryCode
+            root["name"] = boundaryCode
+            if old_root_code and old_root_code != boundaryCode:
+                for b in boundaries:
+                    if b.get("parent") == old_root_code:
+                        b["parent"] = boundaryCode
+
+    # Apply dynamic start/end dates.
+    apply_dynamic_dates(payload)
+
+    return payload
+
+
+def fill_generated_template(base_path, data_path, output_path=None,
+                            sheets=("Boundary List", "Facilities List", "User List")):
+    """
+    Fill a freshly generated (blank) unified-console template with user data
+    from a reference filled template, WITHOUT disturbing the generated
+    template's embedded identity.
+
+    For each target sheet, a value from the reference template is copied into
+    the base (generated) template ONLY where the base cell is empty. This
+    preserves the base template's generation-specific identity cells — the
+    hidden ``_h_Meta_h_`` reference sheet and per-row identity columns — while
+    injecting only the user-entered data (targets, facility/user selections)
+    that the blank generated template lacks.
+
+    Both templates must be generated for the same boundary selection so rows
+    line up by index.
+
+    Returns the path of the filled workbook.
+    """
+    import openpyxl
+
+    base = openpyxl.load_workbook(base_path)
+    data = openpyxl.load_workbook(data_path, data_only=True)
+
+    for sheet in sheets:
+        if sheet not in base.sheetnames or sheet not in data.sheetnames:
+            continue
+        bws = base[sheet]
+        dws = data[sheet]
+        for r in range(1, dws.max_row + 1):
+            for c in range(1, dws.max_column + 1):
+                value = dws.cell(r, c).value
+                if value in (None, ""):
+                    continue
+                cell = bws.cell(r, c)
+                if cell.value in (None, ""):
+                    cell.value = value
+
+    if output_path is None:
+        output_path = os.path.join(
+            os.path.dirname(base_path), "filled_" + os.path.basename(base_path)
+        )
+    base.save(output_path)
+    return output_path
 
 
 def load_payload(service_name, filename):

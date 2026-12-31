@@ -43,9 +43,8 @@ Console-API-Automation/
 │   ├── api_client.py              # HTTP client wrapper (JSON + file upload)
 │   ├── auth.py                    # Authentication token management
 │   ├── config.py                  # Configuration loader
-│   ├── data_loader.py             # Payload loader with dynamic dates
-│   ├── request_info.py            # Request metadata builder
-│   └── search_helpers.py          # Common search operations
+│   ├── data_loader.py             # Payload loader: dynamic dates, campaign variables, template fill
+│   └── campaign_helpers.py        # Shared campaign helpers: request info, id persistence, search, status poller
 ├── payloads/                       # JSON payload templates
 │   ├── campaign/                  # Campaign service payloads
 │   │   ├── create_setup.json      # Initial campaign setup
@@ -63,7 +62,6 @@ Console-API-Automation/
 │       ├── process_validation.json # Trigger process validation
 │       └── process_search.json    # Poll processing status
 ├── data/                          # Test data
-│   ├── inputs.json               # Test input data
 │   └── outputs/                  # Test outputs
 │       └── campaign_ids.json     # Generated campaign IDs
 ├── reports/                       # Test reports
@@ -75,6 +73,7 @@ Console-API-Automation/
 ├── .github/                       # CI/CD configuration
 │   └── workflows/
 │       └── ci.yml                # GitHub Actions test pipeline
+├── conftest.py                   # Shared pytest fixtures (session auth_token, api_client)
 ├── generate_dashboard.py         # Dashboard generator script
 ├── .env                          # Environment configuration
 ├── .env.example                  # Example environment template
@@ -108,14 +107,16 @@ Console-API-Automation/
    - Dynamic JSON payload loading
    - Template-based payload structure
 
-5. **Request Metadata** (`utils/request_info.py`)
-   - Standardized RequestInfo object creation
-   - API metadata and user context
+5. **Shared Test Fixtures** (`conftest.py`)
+   - Session-scoped `auth_token` fixture (one OAuth login per test session instead of per test)
+   - `api_client` fixture: an `APIClient` bound to the session token
+   - Consumed by test classes via their `setup(self, auth_token, api_client)` fixture
 
-6. **Search Helpers** (`utils/search_helpers.py`)
-   - Generic search functionality
-   - ID extraction from output files
-   - Reusable across multiple services
+6. **Campaign Test Helpers** (`utils/campaign_helpers.py`)
+   - RequestInfo builder with the Campaign Manager role (`get_campaign_request_info`)
+   - Campaign-id persistence to `data/outputs/campaign_ids.json` (`load_campaign_ids` / `save_campaign_ids`)
+   - Campaign search (`search_campaign`) and a generic status poller (`poll_until`)
+   - Consolidated from the two test modules; reusable across campaign tests
 
 ### Test Flow
 
@@ -194,6 +195,17 @@ HIERARCHYTYPE=MICROPLAN
 BOUNDARY_TYPE=LOCALITY
 BOUNDARY_CODE=your_boundary_code
 
+# Campaign variables (injected into every campaign payload)
+PROJECT_TYPE=Bednet
+
+# Excel template handling for the campaign creation flow (leave both empty to
+# upload the blank generated template):
+#  - UPLOAD_TEMPLATE_PATH: a ready filled template to upload as-is
+#  - TEMPLATE_DATA_PATH: a reference filled template to copy user data FROM into
+#    the freshly generated template
+UPLOAD_TEMPLATE_PATH=
+TEMPLATE_DATA_PATH=/path/to/reference_filled_template.xlsx
+
 SERVICE_EXCEL_INGESTION=/excel-ingestion/v1/data
 SERVICE_FILESTORE=/filestore/v1/files
 ```
@@ -221,9 +233,12 @@ python -m pytest tests/ -v
 | `CLIENT_AUTH_HEADER` | Basic auth header for OAuth | `Basic ZWdvdi11c2VyLWNsaWVudDo=` |
 | `SEARCH_LIMIT` | Default search limit | `200` |
 | `SEARCH_OFFSET` | Default search offset | `0` |
-| `HIERARCHYTYPE` | Boundary hierarchy type | `MICROPLAN` |
-| `BOUNDARY_TYPE` | Boundary type | `LOCALITY` |
-| `BOUNDARY_CODE` | Boundary code | `MICROPLAN_MO_13_03_02_03_02_TUGLOR` |
+| `HIERARCHYTYPE` | Boundary hierarchy type (injected into campaign payloads) | `NIGERIA` |
+| `BOUNDARY_TYPE` | Boundary type | `COUNTRY` |
+| `BOUNDARY_CODE` | Root boundary code (injected into campaign payloads) | `NIGERIA_NI` |
+| `PROJECT_TYPE` | Campaign project type (injected into campaign payloads) | `Bednet` |
+| `UPLOAD_TEMPLATE_PATH` | Optional: a ready filled template uploaded as-is (must match the campaign) | `` (empty) |
+| `TEMPLATE_DATA_PATH` | Optional: reference filled template to copy user data FROM into the generated template | `/path/to/filled.xlsx` |
 | `SERVICE_PROJECT` | Project service endpoint | `/project/v1` |
 | `SERVICE_PROJECT_FACILITY` | Project facility endpoint | `/project/facility/v1` |
 | `SERVICE_PROJECT_STAFF` | Project staff endpoint | `/project/staff/v1` |
@@ -270,18 +285,20 @@ This ensures the root directory is in the Python path for imports.
 
 ### Excel Ingestion + Campaign E2E Flow
 
-The `TestExcelIngestionE2E` test covers the full campaign lifecycle with excel ingestion:
+The `TestExcelIngestionE2E` test covers the full campaign lifecycle with excel ingestion. Campaign variables (`PROJECT_TYPE`, `HIERARCHYTYPE`, `BOUNDARY_CODE`) and dynamic dates are injected into every payload via `apply_campaign_variables()`:
 
-1. **Create Campaign Draft** - Setup with boundary and delivery rules
+1. **Create Campaign Draft** - Setup with boundary and delivery rules (variables injected)
 2. **Generate Excel Template** - POST to `/excel-ingestion/v1/data/generate/_init`
 3. **Poll Generation Status** - POST to `/excel-ingestion/v1/data/generate/_search`
 4. **Get Download URL** - GET from `/filestore/v1/files/url`
-5. **Download Excel File** - Download from pre-signed S3 URL
-6. **Use Upload FileStoreId** - Use pre-configured filestoreId for upload
-7. **Update Campaign Files** - Attach resource with uploaded filestoreId
-8. **Finalize Campaign** - Change action to `create`
+5. **Download Excel File** - Download the generated template from pre-signed S3 URL
+6. **Fill & Upload Template** - Fill the freshly generated template with user data from `TEMPLATE_DATA_PATH` (preserving the template's embedded identity), then upload to filestore. Falls back to `UPLOAD_TEMPLATE_PATH`, or the blank generated template, if not configured.
+7. **Update Campaign Files** - Attach resource with the uploaded filestoreId
+8. **Finalize Campaign** - Change action to `create` (resource filestoreId re-stamped)
 9. **Wait for Campaign Status** - Poll until `created`
 10. **Save IDs** - Write `campaign_ids.json` for downstream tests
+
+> **Note on template identity:** Each generated template embeds a per-campaign reference (hidden `_h_Meta_h_` sheet). A template from a different campaign is rejected (`reference mismatch`) and a blank one is rejected (`template not valid`). The flow therefore fills *this campaign's own* generated template with data copied from the reference file — copying values only where the fresh cell is empty, so the campaign's identity and per-row columns are preserved. The reference file must be generated for the **same boundary selection**.
 
 ### Search Services Flow
 
@@ -303,27 +320,29 @@ Each test module follows this pattern:
 ```python
 # 1. Imports
 from utils.api_client import APIClient
-from utils.auth import get_auth_token
 from utils.data_loader import load_payload, apply_dynamic_dates
-from utils.request_info import get_request_info
+from utils.campaign_helpers import get_campaign_request_info, save_campaign_ids
 from utils.config import tenantId, locale
 
-# 2. Test Functions (with assertions)
-def test_create_campaign():
-    """Test case with assertions"""
-    token = get_auth_token("user")
-    client = APIClient(token=token)
+# 2. Test Classes (with assertions)
+class TestCampaign:
+    @pytest.fixture(autouse=True)
+    def setup(self, auth_token, api_client):
+        # Fixtures come from conftest.py: session-scoped token + bound client
+        self.token = auth_token
+        self.client = api_client
 
-    response = create_campaign_setup(token, client)
+    def test_create_campaign(self):
+        """Test case with assertions"""
+        response = create_campaign_setup(self.token, self.client)
 
-    # Assertions
-    assert response.status_code in [200, 202], f"Failed: {response.text}"
-    campaign_id = response.json()["CampaignDetails"]["id"]
-    assert campaign_id, "Campaign ID not generated"
+        # Assertions
+        assert response.status_code in [200, 202], f"Failed: {response.text}"
+        campaign_id = response.json()["CampaignDetails"]["id"]
+        assert campaign_id, "Campaign ID not generated"
 
-    # Store ID for later use
-    with open("data/outputs/campaign_ids.json", "w") as f:
-        json.dump({"campaignId": campaign_id}, f)
+        # Store ID for later use
+        save_campaign_ids({"campaignId": campaign_id})
 
 # 3. Helper Functions (reusable, no assertions)
 def create_campaign_setup(token, client):
@@ -332,7 +351,7 @@ def create_campaign_setup(token, client):
     payload = apply_dynamic_dates(payload)  # Set future dates
 
     # Inject dynamic data
-    payload["RequestInfo"] = get_request_info(token)
+    payload["RequestInfo"] = get_campaign_request_info(token)
     payload["CampaignDetails"]["tenantId"] = tenantId
     payload["CampaignDetails"]["locale"] = locale
 
@@ -369,24 +388,27 @@ def create_campaign_setup(token, client):
 4. **Implement Tests**:
    ```python
    from utils.api_client import APIClient
-   from utils.auth import get_auth_token
    from utils.data_loader import load_payload, apply_dynamic_dates
-   from utils.request_info import get_request_info
+   from utils.campaign_helpers import get_campaign_request_info
    from utils.config import tenantId, locale
+   import pytest
    import uuid
 
-   def test_create_new_entity():
-       token = get_auth_token("user")
-       client = APIClient(token=token)
+   class TestNewService:
+       @pytest.fixture(autouse=True)
+       def setup(self, auth_token, api_client):
+           self.token = auth_token
+           self.client = api_client
 
-       response = create_new_entity(token, client)
-       assert response.status_code in [200, 202]
+       def test_create_new_entity(self):
+           response = create_new_entity(self.token, self.client)
+           assert response.status_code in [200, 202]
 
    def create_new_entity(token, client):
        payload = load_payload("new_service", "create_entity.json")
        payload = apply_dynamic_dates(payload)  # If payload has date fields
        payload["Entity"]["clientReferenceId"] = str(uuid.uuid4())
-       payload["RequestInfo"] = get_request_info(token)
+       payload["RequestInfo"] = get_campaign_request_info(token)
        return client.post("/new-service/v1/_create", payload)
    ```
 
@@ -614,24 +636,26 @@ response = client.upload_file("/filestore/v1/files", "path/to/file.xlsx", {"tena
 
 ### auth.py
 
-**Function: get_auth_token(service)**
+**Function: get_auth_token(service=None)**
 
-Obtains OAuth2 access token for a service.
+Obtains an OAuth2 access token using the credentials from the environment (`.env`).
 
 ```python
 from utils.auth import get_auth_token
 
-token = get_auth_token("user")
+token = get_auth_token()
 ```
 
 **Parameters:**
-- `service` (str): Service name (e.g., "user", "individual")
+- `service` (str, optional): Accepted for backwards compatibility but unused; credentials come entirely from the environment.
 
 **Returns:**
 - `str`: Access token
 
 **Raises:**
-- `Exception`: If authentication fails
+- `AssertionError`: If authentication fails
+
+> **Note:** Tests normally obtain the token via the session-scoped `auth_token` fixture in `conftest.py` rather than calling `get_auth_token()` directly, so login happens once per test session.
 
 ### config.py
 
@@ -654,6 +678,9 @@ params = search_params  # Contains limit, offset, tenantId
 - `search_limit`, `search_offset`: Pagination settings
 - `search_params`: Dictionary with limit, offset, tenantId
 - `hierarchyType`, `boundaryCode`, `boundaryType`: Boundary configs
+- `projectType`: Campaign project type (from `PROJECT_TYPE`, default `Bednet`)
+- `uploadTemplatePath`: Optional ready-template path (from `UPLOAD_TEMPLATE_PATH`)
+- `templateDataPath`: Optional reference-template path to fill from (from `TEMPLATE_DATA_PATH`)
 - `SERVICE_EXCEL_INGESTION`: Excel ingestion service endpoint
 - `SERVICE_FILESTORE`: Filestore service endpoint
 
@@ -704,24 +731,111 @@ payload = apply_dynamic_dates(payload)  # Sets dates to tomorrow -> one month la
 - `get_tomorrow_iso()`: Returns tomorrow in ISO format (`YYYY-MM-DDTHH:MM:SS.000Z`)
 - `get_one_month_later_iso()`: Returns one month after tomorrow in ISO format
 
-### request_info.py
+**Function: apply_campaign_variables(payload)**
 
-**Function: get_request_info(token)**
-
-Creates standardized RequestInfo object.
+Injects campaign variables from config into a campaign payload and applies dynamic dates.
 
 ```python
-from utils.request_info import get_request_info
+from utils.data_loader import load_payload, apply_campaign_variables
 
-request_info = get_request_info(token)
-payload["RequestInfo"] = request_info
+payload = load_payload("campaign", "create_setup.json")
+payload = apply_campaign_variables(payload)
 ```
 
-**Parameters:**
-- `token` (str): Authentication token
+Sets `projectType`, `hierarchyType`, and `boundaryCode` (from `.env`) on `CampaignDetails` where those fields exist. For `boundaryCode` it updates both the top-level field and the root boundary entry (`isRoot: true`), re-pointing any direct child boundaries to the new root code so the tree stays consistent. Finally calls `apply_dynamic_dates()`.
 
-**Returns:**
-- `dict`: RequestInfo object with API metadata, user context, and authentication
+**Function: fill_generated_template(base_path, data_path, output_path=None, sheets=(...))**
+
+Fills a freshly generated (blank) unified-console template with user data from a reference filled template, **without** disturbing the generated template's embedded identity.
+
+```python
+from utils.data_loader import fill_generated_template
+
+filled = fill_generated_template(downloaded_template, reference_filled_template)
+```
+
+For each sheet (`Boundary List`, `Facilities List`, `User List` by default), a value from the reference template is copied into the base template **only where the base cell is empty** — preserving the base template's generation-specific identity cells (hidden `_h_Meta_h_` sheet and per-row identity columns) while injecting the user-entered data. Both templates must be generated for the same boundary selection so rows line up by index. Returns the path of the filled workbook.
+
+### campaign_helpers.py
+
+Shared helpers for campaign-related tests, consolidated from the two test modules.
+
+**Function: get_campaign_request_info(token)**
+
+Creates a standardized RequestInfo object with the Campaign Manager role.
+
+```python
+from utils.campaign_helpers import get_campaign_request_info
+
+payload["RequestInfo"] = get_campaign_request_info(token)
+```
+
+- **Parameters:** `token` (str) - Authentication token
+- **Returns:** `dict` - RequestInfo object with API metadata, user context (Campaign Manager role), and authentication
+
+**Functions: load_campaign_ids() / save_campaign_ids(data)**
+
+Persist campaign data to and from `data/outputs/campaign_ids.json`.
+
+```python
+from utils.campaign_helpers import load_campaign_ids, save_campaign_ids
+
+save_campaign_ids({"campaignId": campaign_id})
+data = load_campaign_ids()  # dict, or None if the file does not exist
+```
+
+- `load_campaign_ids()` **Returns:** `dict` of saved campaign data, or `None` if the file is absent
+- `save_campaign_ids(data)` writes `data` as indented JSON (creating `data/outputs/` if needed)
+
+**Function: search_campaign(token, client, campaign_number=None, campaign_id=None)**
+
+Searches for a campaign via the project-factory `/search` endpoint.
+
+```python
+from utils.campaign_helpers import search_campaign
+
+response = search_campaign(token, client, campaign_number="CMP-123")
+response = search_campaign(token, client, campaign_id=campaign_id)
+```
+
+- **Parameters:** `token`, `client` (`APIClient`), and one (or both) of `campaign_number` / `campaign_id`
+- **Returns:** the raw HTTP response
+
+**Function: poll_until(poll_fn, success="completed", failure="failed", max_attempts=60, delay=5, label="status")**
+
+Generic status poller used by the generation, process, and campaign wait helpers.
+
+```python
+from utils.campaign_helpers import poll_until
+
+response, ok, extra = poll_until(poll_fn, success="created", label="campaign")
+```
+
+- **Parameters:**
+  - `poll_fn`: callable invoked each attempt, returning a `(status, response, payload)` tuple
+  - `success` / `failure` (str): terminal status strings
+  - `max_attempts` (int): number of attempts before giving up
+  - `delay` (int): seconds between attempts
+  - `label` (str): label used in progress logging
+- **Returns:** `(response, success, payload)` where `success` is `True` only when the target status was reached
+
+### conftest.py
+
+Shared pytest fixtures at the repo root. The auth token is fetched once per test session instead of once per test method.
+
+```python
+class TestExample:
+    @pytest.fixture(autouse=True)
+    def setup(self, auth_token, api_client):
+        self.token = auth_token
+        self.client = api_client
+```
+
+**Fixture: auth_token** (scope: `session`)
+- A single OAuth token (via `get_auth_token()`) reused across the whole test session
+
+**Fixture: api_client**
+- An `APIClient` bound to the session `auth_token`
 
 ---
 
@@ -791,3 +905,9 @@ payload["RequestInfo"] = request_info
 5. **Search Tests Failing**
    - Run `test_excel_ingestion.py` first to create a campaign and generate `campaign_ids.json`
    - Verify `campaign_ids.json` contains valid `campaignId` and `campaignNumber`
+
+6. **Campaign Fails During Processing (status `failed`)**
+   - `VALIDATION_ERROR_PRODUCT_VARIANT` - the `productVariantId` in the delivery-rule payloads is not valid for the tenant; update it in the `payloads/campaign/*.json` files
+   - `reference mismatch` - the uploaded template belongs to a different campaign; ensure the flow fills and uploads *this campaign's own* generated template (see the E2E flow note)
+   - `template not valid` - the uploaded template has no data; set `TEMPLATE_DATA_PATH` to a reference filled template for the same boundary selection
+   - A transient filestore `Error in Configuration` on upload is server-side; re-run the flow
